@@ -3,6 +3,7 @@ djangorestframework==3.18.3
 djangorestframework_simplejwt==5.5.1
 psycopg[binary]==3.3.10
 boto3==1.45.1
+botocore[crt]==1.45.1
 gunicorn==27.0.1
 django-environ==0.14.0
 pytest==9.2.0
