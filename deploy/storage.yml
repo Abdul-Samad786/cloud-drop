@@ -1,0 +1,167 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CloudDrop storage: one private, encrypted S3 bucket for user files (accessed only through
+  presigned URLs), a browser CORS rule, and a least-privilege IAM managed policy with an
+  optional dev IAM user.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: "browser <-presigned POST/GET-> S3 ; Django signs URLs & HEADs/DELETEs objs, never sees bytes"
+    must:
+      - "bucket never public; all access via presigned URLs or IAM policy below"
+      - "no secrets/keys in this template; access keys created by hand, outside CFN"
+      - "app IAM perms scoped to users/* (+ ListBucket) -- keep in sync with backend key scheme users/<uid>/<fid>"
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Environment name; part of the bucket name.
+  AllowedOrigins:
+    Type: CommaDelimitedList
+    Default: "http://localhost:5173,http://localhost:3000"
+    Description: Exact browser origins allowed by CORS (no wildcards). Set the real frontend origin for staging/prod.
+  CreateDevUser:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create an IAM user for local development (you create its access key by hand). Use false in prod and attach the policy to a role instead.
+
+Conditions:
+  CreateUser: !Equals [!Ref CreateDevUser, "true"]
+
+Resources:
+  FilesBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          user file store. name derived (env+acct+region) so .env value is predictable & globally unique.
+          no versioning: deleting a file must really delete it (privacy); delete markers would keep old bytes.
+        must:
+          - "PublicAccessBlock all 4 = true"
+          - "Retain on delete: stack deletion must not destroy user data"
+        mutable: review-required
+    Properties:
+      BucketName: !Sub "clouddrop-${Environment}-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: !Ref AllowedOrigins
+            AllowedMethods: [GET, POST]
+            AllowedHeaders: ["*"]
+            ExposedHeaders: [ETag]
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-multipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  FilesBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "defence in depth: refuse plain HTTP and TLS < 1.2 even for valid signatures"
+        must:
+          - "keep both Deny statements"
+    Properties:
+      Bucket: !Ref FilesBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt FilesBucket.Arn
+              - !Sub "${FilesBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: DenyOldTls
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt FilesBucket.Arn
+              - !Sub "${FilesBucket.Arn}/*"
+            Condition:
+              NumericLessThan:
+                s3:TlsVersion: 1.2
+
+  AppAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          exactly what the Django backend calls. PutObject is needed because presigned POSTs are
+          authorised as the signer. ListBucket (no prefix condition) makes HeadObject on a missing
+          key return 404 instead of 403.
+        must:
+          - "no wildcard actions; object access limited to users/*"
+        mutable: review-required
+    Properties:
+      Description: CloudDrop backend access to the files bucket (presign, head, delete).
+      Users: !If [CreateUser, [!Ref DevUser], !Ref "AWS::NoValue"]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ObjectAccessUnderUsersPrefix
+            Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+              - s3:DeleteObject
+            Resource: !Sub "${FilesBucket.Arn}/users/*"
+          - Sid: HeadReturns404NotAccessDenied
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt FilesBucket.Arn
+
+  DevUser:
+    Type: AWS::IAM::User
+    Condition: CreateUser
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "local dev identity for the clouddrop-dev profile; no key created here (keys would land in CFN state/outputs)"
+        must:
+          - "never add access keys to this template"
+    Properties:
+      Tags:
+        - Key: project
+          Value: clouddrop
+
+Outputs:
+  BucketName:
+    Description: Value for AWS_STORAGE_BUCKET in .env
+    Value: !Ref FilesBucket
+  BucketRegion:
+    Description: Value for AWS_REGION in .env
+    Value: !Ref "AWS::Region"
+  AppAccessPolicyArn:
+    Description: Attach this to the task/instance role in deployment.
+    Value: !Ref AppAccessPolicy
+  DevUserName:
+    Condition: CreateUser
+    Description: IAM user to create an access key for (profile clouddrop-dev).
+    Value: !Ref DevUser
