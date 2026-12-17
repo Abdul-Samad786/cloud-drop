@@ -6,8 +6,9 @@ PostgreSQL 16, Amazon S3 (`ap-southeast-2`).
 **Core rule:** file bytes never pass through Django. Browsers upload and download
 directly with presigned S3 URLs; Django only stores metadata and issues URLs.
 
-> Status: **Block 1 – backend core.** Auth, models, health check. Upload, sharing,
-> activity endpoints, S3, frontend, Nginx and CI come in later blocks.
+> Status: **Block 3 – S3 file API.** Auth, health check, CI, and presigned
+> upload/confirm/list/download/delete. Sharing and activity endpoints, frontend and
+> Nginx come in later blocks.
 
 ## Layout
 
@@ -15,12 +16,15 @@ directly with presigned S3 URLs; Django only stores metadata and issues URLs.
 backend/            Django project
   config/           settings, urls, wsgi, health view
   accounts/         custom User, register / token / me
-  files/            File model (metadata only)
+  files/            File model, S3 client (files/s3.py), file API,
+                    cleanup_pending management command
   sharing/          ShareLink, ActivityLog
-  tests/            pytest suite (runs against PostgreSQL)
+  tests/            pytest suite (PostgreSQL + moto-mocked S3)
+  scripts/          smoke_test.py: end-to-end check against real S3
   requirements.txt  pinned dependencies
   Dockerfile        production image (gunicorn, non-root)
-frontend/ nginx/ deploy/ .github/workflows/   placeholders for later blocks
+.github/workflows/ ci-cd.yml: tests on push/PR to main
+frontend/ nginx/ deploy/   placeholders for later blocks
 docker-compose.yml  local PostgreSQL 16
 .env.example        configuration template (placeholders only)
 ```
@@ -70,7 +74,8 @@ docker-compose.yml  local PostgreSQL 16
    Settings read the repo-root `.env` automatically; real environment variables override it.
 
 5. **Run the tests** (needs the database from step 2; pytest-django creates a
-   throwaway `test_clouddrop` database):
+   throwaway `test_clouddrop` database). S3 is mocked with moto and fake
+   credentials, so tests never need AWS access, a bucket or a profile:
 
    ```bash
    .venv/bin/pytest
@@ -84,13 +89,14 @@ docker-compose.yml  local PostgreSQL 16
 | `DATABASE_URL` | yes | — | no default |
 | `DEBUG` | no | `False` | |
 | `ALLOWED_HOSTS` | no | empty | comma-separated |
-| `AWS_STORAGE_BUCKET` | no | empty | used from a later block |
-| `AWS_REGION` | no | `ap-southeast-2` | |
+| `AWS_STORAGE_BUCKET` | for file API | empty | private bucket name |
+| `AWS_REGION` | no | `ap-southeast-2` | client uses `https://s3.<region>.amazonaws.com`, SigV4, virtual-host addressing |
+| `AWS_PROFILE` | no | — | optional; any source in boto3's default credential chain works |
 | `MAX_FILE_SIZE` | no | `52428800` (50 MB) | bytes |
 | `USER_QUOTA_BYTES` | no | `524288000` (500 MB) | bytes |
 | `POSTGRES_DB/USER/PASSWORD` | compose | — | used by `docker-compose.yml` |
 
-## API (Block 1)
+## API
 
 All endpoints require a JWT (`Authorization: Bearer <access>`) unless marked public.
 Access tokens last 15 minutes, refresh tokens 1 day.
@@ -102,6 +108,13 @@ Access tokens last 15 minutes, refresh tokens 1 day.
 | POST | `/api/auth/token/refresh/` | public | `{refresh}` → `{access}` |
 | GET | `/api/auth/me/` | JWT | `{username, storage_used}` (sum of the user's **ready** file sizes) |
 | GET | `/api/health/` | public | `SELECT 1`; `200 {"status":"ok"}` or `503 {"status":"unavailable"}` |
+| POST | `/api/files/upload-url/` | JWT | `{name, size, content_type}` → `201 {file, upload: {url, fields}, expires_in: 600}` |
+| POST | `/api/files/<id>/confirm/` | JWT | checks the object in S3 and marks the file ready; safe to repeat |
+| GET | `/api/files/` | JWT | the caller's **ready** files |
+| GET | `/api/files/<id>/download-url/` | JWT | ready files only → `{url, expires_in: 120}` |
+| DELETE | `/api/files/<id>/` | JWT | deletes the S3 object, then the record → `204` |
+
+A file belonging to another user always returns `404`, exactly like a missing file.
 
 Example:
 
@@ -113,6 +126,71 @@ curl -s -H 'Content-Type: application/json' \
   -d '{"username":"demo","password":"<strong password>"}' http://127.0.0.1:8000/api/auth/token/
 curl -s -H 'Authorization: Bearer <access>' http://127.0.0.1:8000/api/auth/me/
 ```
+
+## File upload flow
+
+File bytes go browser ↔ S3 directly; Django never sees them.
+
+1. `POST /api/files/upload-url/`. Validates `size` (1 … `MAX_FILE_SIZE`) and
+   `content_type` (`type/subtype`). In one transaction it locks the user's row
+   (`select_for_update`), sums **ready + pending** sizes, enforces
+   `USER_QUOTA_BYTES` and creates a `pending` File. The object key is
+   `users/<user_id>/<file_id>` and never contains the filename. The response holds a
+   presigned POST valid for 600 s whose policy pins the bucket, the key, a fixed
+   `Content-Type`, and `content-length-range` equal to the declared size.
+2. The browser POSTs the form `fields` plus the file (last field) to `upload.url`.
+3. `POST /api/files/<id>/confirm/`. `head_object`: missing object → `400` (file stays
+   pending); size differs from the declared size → object and record deleted, `400`;
+   otherwise marked `ready` and an `upload` activity is logged. Confirming an
+   already-ready file returns `200` without logging again.
+4. `GET /api/files/<id>/download-url/` returns a presigned GET valid for 120 s with
+   `Content-Disposition: attachment; filename="<ascii fallback>"; filename*=UTF-8''<RFC 5987>`
+   and logs `download`.
+5. `DELETE /api/files/<id>/` deletes the S3 object first. If S3 fails, the record is
+   kept and the API returns `502` so the user can retry. On success it logs `delete`
+   and removes the record (the activity log keeps the file name).
+
+S3 errors return `502 {"detail": "Storage service error. Please try again."}`; the
+details go to the server log only.
+
+### Cleaning up abandoned uploads
+
+Pending files whose upload never got confirmed still count toward the quota. Remove
+the ones older than one hour (record and object) with:
+
+```bash
+.venv/bin/python manage.py cleanup_pending            # --dry-run to preview
+```
+
+Schedule it (cron, systemd timer or ECS scheduled task) every 15–60 minutes. It
+exits non-zero if any object could not be deleted; those records are kept and
+retried on the next run.
+
+### S3 bucket requirements
+
+- Block Public Access on; no public bucket policy. All access goes through
+  presigned URLs.
+- The server's credentials need `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject`
+  on `arn:aws:s3:::<bucket>/users/*`. `HeadObject` is authorised by
+  `s3:GetObject`; add `s3:ListBucket` on the bucket so a missing object returns
+  404 instead of 403.
+- When the frontend uploads from a browser, the bucket needs a CORS rule allowing
+  `POST` and `GET` from the frontend origin.
+
+### Smoke test against real S3
+
+With the server running locally against a real bucket (for example
+`AWS_PROFILE=clouddrop-dev`):
+
+```bash
+.venv/bin/python scripts/smoke_test.py --base-url http://127.0.0.1:8000
+```
+
+It registers a random user, uploads a small file through the presigned POST,
+confirms it, downloads it and compares the bytes, checks that the unsigned object URL
+returns `403`, deletes it, and prints `PASS`/`FAIL` per step. It never prints tokens,
+passwords or signed URLs. The script needs no AWS credentials itself. It leaves the
+random test user in the database.
 
 ## Data model
 
@@ -134,4 +212,5 @@ docker run --rm --network host --env-file .env clouddrop-backend:dev
 `python:3.12-slim`, runs as the non-root `app` user, serves with
 `gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 2`.
 No secrets are baked in: everything comes from runtime environment variables,
-and `.dockerignore` excludes `.env`, the virtualenv and tests.
+and `.dockerignore` excludes `.env`, the virtualenv, tests and scripts. In AWS,
+give the container an IAM role (task or instance role) instead of keys.
