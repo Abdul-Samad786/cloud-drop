@@ -23,7 +23,7 @@ Metadata:
       - Label: { default: Application }
         Parameters: [Env, BucketName, InstanceType, LatestAmiId]
       - Label: { default: Database }
-        Parameters: [DbInstanceClass, DbPassword]
+        Parameters: [DbInstanceClass, DbBackupRetentionDays, DbPassword]
 
 Parameters:
   VpcId:
@@ -54,6 +54,14 @@ Parameters:
     Type: String
     Default: db.t4g.micro
     AllowedPattern: "^db\\.[a-z0-9]+\\.[a-z0-9]+$"
+  DbBackupRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 35
+    Description: >-
+      Days of automated RDS backups. 7 is the project default; accounts on the AWS free plan are
+      limited to 1 (RDS rejects longer retention there).
   Env:
     Type: String
     Default: prod
@@ -246,7 +254,7 @@ Resources:
       DBParameterGroupName: !Ref DbParameterGroup
       VPCSecurityGroups:
         - !Ref RdsSecurityGroup
-      BackupRetentionPeriod: 7
+      BackupRetentionPeriod: !Ref DbBackupRetentionDays
       DeletionProtection: false
       AutoMinorVersionUpgrade: true
       CopyTagsToSnapshot: true
