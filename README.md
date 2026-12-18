@@ -137,6 +137,32 @@ src/api/activity.js   activity feed + human-readable event labels
 src/pages/…           one component per route; src/components/… shared pieces
 ```
 
+### Design tokens and look
+
+All visual decisions live in one place, [`frontend/src/index.css`](frontend/src/index.css),
+as Tailwind v4 `@theme` tokens, so components only use the utility classes they generate:
+
+| Token | Utilities | Purpose |
+|---|---|---|
+| `--color-brand-*`, `--color-accent-*` | `bg-brand-600`, `text-brand-700` | one indigo accent plus a violet partner |
+| `bg-brand-gradient`, `bg-brand-soft` | custom utilities | gradient for primary buttons, progress bars and the auth panel; soft page backdrop |
+| `--color-canvas/surface/surface-muted/line/ink/ink-muted/ink-soft` | `bg-surface`, `border-line`, `text-ink-muted` | semantic colours; **redefined for dark mode** under `prefers-color-scheme: dark`, so most components need no `dark:` classes |
+| `--radius-ui`, `--radius-card` | `rounded-ui`, `rounded-card` | consistent corners for controls and cards |
+| `--shadow-soft`, `--shadow-lift`, `--shadow-glow` | `shadow-soft`, ... | layered shadows |
+| `--animate-fade-in/scale-in/shimmer` | `animate-scale-in`, ... | modal fade and scale, skeletons; disabled by `prefers-reduced-motion` |
+
+- **Font:** Inter (variable), self-hosted from the `@fontsource-variable/inter` npm package:
+  Vite bundles the `.woff2` files into `/assets`, so the production CSP
+  (`font-src 'self'`) allows it. No Google Fonts or CDNs.
+- **Icons:** `lucide-react` renders inline SVG; illustrations are inline SVG too.
+- **CSP-safe:** no `<style>` tags or `style=""` attributes; the only inline styles are React
+  `style` props for progress-bar widths (set through the DOM, which CSP permits).
+- **Shared components** are in `src/components/ui.jsx` (`Button`, `IconButton` with tooltip,
+  `Field`, `Card`, `Badge`, `Alert`, `Skeleton`, `IconBadge`).
+- **Screenshots** of every screen (desktop 1280 px and mobile 375 px, plus dark-mode
+  samples) are in [`docs/screenshots/`](docs/screenshots/). They were taken with headless
+  Chrome against the production Nginx image, with its CSP enforced.
+
 ### Login tokens and refresh
 
 `api` (our backend) adds `Authorization: Bearer <access>` to every request. When a
