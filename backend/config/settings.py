@@ -93,6 +93,21 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
+    # Rates for ScopedRateThrottle; views opt in with throttle_scope = "<name>".
+    "DEFAULT_THROTTLE_RATES": {
+        "public": "10/minute",  # /api/public/<token>/ and /api/public/<token>/download/
+        "auth": "10/minute",  # register and login
+    },
+    # 0 = identify clients by REMOTE_ADDR only and ignore X-Forwarded-For, which any client
+    # can forge to dodge the limit. Revisit (set to the real proxy count) when Nginx fronts
+    # the app, otherwise every client will look like the proxy.
+    "NUM_PROXIES": 0,
+}
+
+# Throttle counters live in the default cache. LocMemCache is per process (and so per
+# gunicorn worker and per container). A shared Redis cache is future work.
+CACHES = {
+    "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},
 }
 
 SIMPLE_JWT = {

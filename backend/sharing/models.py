@@ -2,6 +2,7 @@ import uuid
 
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 
 
 class ShareLink(models.Model):
@@ -21,6 +22,14 @@ class ShareLink(models.Model):
     def __str__(self):
         return f"ShareLink({self.file_id})"
 
+    @property
+    def has_password(self) -> bool:
+        return bool(self.password_hash)
+
+    @property
+    def is_expired(self) -> bool:
+        return self.expires_at is not None and self.expires_at <= timezone.now()
+
 
 class ActivityLog(models.Model):
     """Audit trail. FKs use SET_NULL and file_name is a snapshot so history survives deletion."""
@@ -32,6 +41,7 @@ class ActivityLog(models.Model):
         SHARE_CREATED = "share_created", "Share created"
         SHARE_REVOKED = "share_revoked", "Share revoked"
         SHARE_DOWNLOAD = "share_download", "Share download"
+        SHARE_PASSWORD_FAILED = "share_password_failed", "Share password failed"
 
     id = models.BigAutoField(primary_key=True)
     user = models.ForeignKey(
@@ -45,7 +55,7 @@ class ActivityLog(models.Model):
     share_link = models.ForeignKey(
         ShareLink, null=True, blank=True, on_delete=models.SET_NULL, related_name="activity"
     )
-    event_type = models.CharField(max_length=20, choices=EventType.choices)
+    event_type = models.CharField(max_length=32, choices=EventType.choices)
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 

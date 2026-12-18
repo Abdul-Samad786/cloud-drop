@@ -1,4 +1,5 @@
 import pytest
+from django.core.cache import cache
 
 from files.s3 import get_s3_client
 
@@ -35,3 +36,11 @@ def s3_bucket(fake_aws):
             CreateBucketConfiguration={"LocationConstraint": TEST_REGION},
         )
         yield client
+
+
+@pytest.fixture(autouse=True)
+def clean_cache():
+    """Throttle counters live in the (per-process) cache; start every test with none."""
+    cache.clear()
+    yield
+    cache.clear()
