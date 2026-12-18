@@ -24,7 +24,8 @@ backend/            Django project
   requirements.txt  pinned dependencies
   Dockerfile        production image (gunicorn, non-root)
 .github/workflows/ ci-cd.yml: tests on push/PR to main
-frontend/ nginx/ deploy/   placeholders for later blocks
+deploy/            storage.yml (S3 + IAM, CloudFormation) and setup guide
+frontend/ nginx/   placeholders for later blocks
 docker-compose.yml  local PostgreSQL 16
 .env.example        configuration template (placeholders only)
 ```
@@ -167,6 +168,10 @@ exits non-zero if any object could not be deleted; those records are kept and
 retried on the next run.
 
 ### S3 bucket requirements
+
+The CloudFormation template in [`deploy/storage.yml`](deploy/storage.yml) creates all of
+this; see [`deploy/README.md`](deploy/README.md) for the step-by-step setup.
+
 
 - Block Public Access on; no public bucket policy. All access goes through
   presigned URLs.

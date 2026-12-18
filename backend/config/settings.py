@@ -29,8 +29,10 @@ ALLOWED_HOSTS = env("ALLOWED_HOSTS")
 DATABASES = {"default": env.db("DATABASE_URL")}  # no default
 DATABASES["default"]["CONN_MAX_AGE"] = 60
 
-AWS_STORAGE_BUCKET = env("AWS_STORAGE_BUCKET")
-AWS_REGION = env("AWS_REGION")
+# .strip(): a stray space after "=" in .env (or a Docker --env-file) would otherwise
+# become part of the name and every S3 call would fail with ParamValidationError.
+AWS_STORAGE_BUCKET = env("AWS_STORAGE_BUCKET").strip()
+AWS_REGION = env("AWS_REGION").strip()
 MAX_FILE_SIZE = env("MAX_FILE_SIZE")
 USER_QUOTA_BYTES = env("USER_QUOTA_BYTES")
 
