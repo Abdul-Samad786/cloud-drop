@@ -6,9 +6,9 @@ PostgreSQL 16, Amazon S3 (`ap-southeast-2`).
 **Core rule:** file bytes never pass through Django. Browsers upload and download
 directly with presigned S3 URLs; Django only stores metadata and issues URLs.
 
-> Status: **Block 3 – S3 file API.** Auth, health check, CI, and presigned
-> upload/confirm/list/download/delete. Sharing and activity endpoints, frontend and
-> Nginx come in later blocks.
+> Status: **Block 4 – sharing and activity.** Auth, health check, CI, presigned file
+> API, share links with public download, and an activity feed. Frontend and Nginx
+> come in later blocks.
 
 ## Layout
 
@@ -18,7 +18,7 @@ backend/            Django project
   accounts/         custom User, register / token / me
   files/            File model, S3 client (files/s3.py), file API,
                     cleanup_pending management command
-  sharing/          ShareLink, ActivityLog
+  sharing/          ShareLink, ActivityLog, share + public + activity API
   tests/            pytest suite (PostgreSQL + moto-mocked S3)
   scripts/          smoke_test.py: end-to-end check against real S3
   requirements.txt  pinned dependencies
@@ -114,8 +114,15 @@ Access tokens last 15 minutes, refresh tokens 1 day.
 | GET | `/api/files/` | JWT | the caller's **ready** files |
 | GET | `/api/files/<id>/download-url/` | JWT | ready files only → `{url, expires_in: 120}` |
 | DELETE | `/api/files/<id>/` | JWT | deletes the S3 object, then the record → `204` |
+| POST | `/api/files/<id>/shares/` | JWT | `{expires_at?, password?, max_downloads?}` → `201` with the link's `token` and `path` (`/s/<token>`); ready files only |
+| GET | `/api/files/<id>/shares/` | JWT | the file's links, with `has_password`, never the hash |
+| POST | `/api/shares/<id>/revoke/` | JWT | `is_active=false`; repeating it is safe |
+| GET | `/api/activity/` | JWT | the caller's activity, newest first, paginated (`?page=`, `?page_size=` up to 100) |
+| GET | `/api/public/<token>/` | public, throttled | `{name, size, password_required, expires_at}` |
+| POST | `/api/public/<token>/download/` | public, throttled | `{password?}` → `{url, expires_in: 120}` |
 
-A file belonging to another user always returns `404`, exactly like a missing file.
+A file or share link belonging to another user always returns `404`, exactly like a
+missing one.
 
 Example:
 
@@ -197,6 +204,60 @@ returns `403`, deletes it, and prints `PASS`/`FAIL` per step. It never prints to
 passwords or signed URLs. The script needs no AWS credentials itself. It leaves the
 random test user in the database.
 
+## Sharing
+
+An owner creates a link for a **ready** file; anyone holding the link can download it
+until it expires, is revoked, or runs out of downloads.
+
+- **Token:** `secrets.token_urlsafe(32)` (256 bits). The frontend page is `/s/<token>`; the
+  API returns the `path`, the frontend will serve it.
+- **Password (optional):** stored with Django's `make_password`; never returned, never
+  logged. A blank password is rejected (`400`) so an "open" link cannot be created by
+  accident. Failed attempts return `403` and log `share_password_failed`.
+- **Limits:** `expires_at` must be in the future; `max_downloads` must be at least 1.
+- **Public lookups never reveal why a link is unusable.** Unknown, revoked, expired and
+  not-ready links all return the same `404 {"detail": "Not found."}`. Responses never
+  include the owner's name or email, ids or counters.
+- **Download counting is one atomic SQL `UPDATE`:**
+  `... SET download_count = download_count + 1 WHERE id = ? AND is_active AND (expires_at
+  IS NULL OR expires_at > now) AND (max_downloads IS NULL OR download_count <
+  max_downloads)`. If it changes no row the answer is `410 Gone`. There is no
+  read-then-write step, so concurrent visitors cannot exceed the limit; a threaded test
+  against PostgreSQL proves 20 simultaneous requests on a limit of 5 produce exactly 5
+  downloads.
+- **Order of checks on download:** link usable → password (`403`) → limit (`410`) → sign
+  a 120 s URL → log `share_download`. The password is checked first so a visitor without
+  it cannot learn whether the limit is used up. Wrong passwords never count as downloads.
+  If signing fails the whole step rolls back, so an S3 error never burns a download.
+- **Activity:** `GET /api/activity/` returns the caller's own actions plus anonymous
+  visitor events (`share_download`, `share_password_failed`) on the caller's files.
+  Event types: `upload`, `download`, `delete`, `share_created`, `share_revoked`,
+  `share_download`, `share_password_failed`. Rows keep a `file_name` snapshot, so they
+  survive deleting the file. One limit: visitor events on a file lose their link to the
+  owner once the file is deleted (they stay in the table but leave the owner's feed).
+  `ip_address` is `REMOTE_ADDR` only for now.
+
+## Rate limiting
+
+DRF `ScopedRateThrottle`, **10 requests per minute per client IP** for each scope:
+
+| Scope | Endpoints |
+|---|---|
+| `public` | `GET /api/public/<token>/` and `POST /api/public/<token>/download/` (one shared allowance) |
+| `auth` | `POST /api/auth/register/` and `POST /api/auth/token/` (one shared allowance) |
+
+Over the limit returns `429` with a `Retry-After` header. Notes:
+
+- **The counters live in Django's default cache, `LocMemCache`, which is per process.**
+  Each gunicorn worker (the image runs 2) and each container counts separately, so the
+  real limit is roughly 10 × the number of processes. A shared cache (Redis) is future
+  work and fixes this.
+- `NUM_PROXIES = 0`: clients are identified by `REMOTE_ADDR` only. `X-Forwarded-For` is
+  ignored because any client can forge it to dodge the limit. When Nginx is added, every
+  request will come from the proxy's address, so set `NUM_PROXIES` to the real proxy
+  count (and make Nginx overwrite the header) at the same time.
+- Tests clear the cache before each test; the concurrency test lifts the limit for itself.
+
 ## Data model
 
 - `accounts.User`: custom `AbstractUser` (set before the first migration).
@@ -205,7 +266,8 @@ random test user in the database.
 - `sharing.ShareLink`: UUID pk, file (cascade), unique token, optional password hash,
   expiry, download limit and count, active flag.
 - `sharing.ActivityLog`: user, file and share_link are nullable `SET_NULL` with a
-  `file_name` snapshot, so history survives file deletion.
+  `file_name` snapshot, so history survives file deletion. `user` is empty for anonymous
+  visitors of a public link.
 
 ## Docker image
 
