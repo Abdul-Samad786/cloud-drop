@@ -357,6 +357,11 @@ aws cloudformation describe-stacks --region ap-southeast-2 --profile <admin-prof
 
 `CAPABILITY_NAMED_IAM` is needed because the role has a fixed name.
 
+**AWS free plan accounts:** RDS there rejects backup retention above 1 day ("exceeds the
+maximum available to free tier customers"), so add `DbBackupRetentionDays=1` to
+`--parameter-overrides`. The default stays 7. If a create fails and rolls back, delete the
+stack (it is in `ROLLBACK_COMPLETE`) before running `deploy` again.
+
 **3. Allow the new origin in S3 CORS.** Browsers upload straight to S3, so the bucket's CORS
 rule must include `http://<ElasticIp>`. The storage stack owns that rule, so update its
 `AllowedOrigins` parameter (repeat the other parameters with the values you used before),
@@ -442,8 +447,10 @@ done
 # 2. Delete the stack (EC2, Elastic IP, RDS with a final snapshot, roles, groups, log group, repos)
 aws cloudformation delete-stack --stack-name clouddrop-infra-prod
 aws cloudformation wait stack-delete-complete --stack-name clouddrop-infra-prod
-# 3. Delete what the stack does not own: the app parameters and, once you don't need it, the final DB snapshot
+# 3. Delete what the stack does not own: the app parameters, the admin copy of the DB password
+#    (if you stored one under /clouddrop/admin/) and, once you don't need it, the final DB snapshot
 aws ssm delete-parameters --names $(aws ssm get-parameters-by-path --path /clouddrop/prod/ --query 'Parameters[].Name' --output text)
+aws ssm delete-parameters --names $(aws ssm get-parameters-by-path --path /clouddrop/admin/ --recursive --query 'Parameters[].Name' --output text)
 aws rds describe-db-snapshots --snapshot-type manual --query 'DBSnapshots[].DBSnapshotIdentifier' --output text
 aws rds delete-db-snapshot --db-snapshot-identifier <snapshot-id>
 # 4. Verify nothing remains (each should print nothing, or an empty list)
@@ -453,13 +460,35 @@ aws ec2 describe-addresses --filters Name=tag:project,Values=clouddrop --query '
 aws rds describe-db-instances --query "DBInstances[?DBName=='clouddrop'].DBInstanceIdentifier"
 aws rds describe-db-snapshots --snapshot-type manual --query 'DBSnapshots[].DBSnapshotIdentifier'
 aws ecr describe-repositories --query "repositories[?starts_with(repositoryName,'clouddrop')].repositoryName"
-aws ssm get-parameters-by-path --path /clouddrop/prod/ --query 'Parameters[].Name'
+aws ssm get-parameters-by-path --path /clouddrop/ --recursive --query 'Parameters[].Name'
 ```
 
 The S3 bucket belongs to the storage stack and is retained on purpose; delete it separately
 (see "Teardown" near the top) if you're finished with it. Also remove `http://<ElasticIp>` from
 its CORS origins. Note: CloudFormation's ECR resource does support `EmptyOnDelete: true`, which
 would make step 1 unnecessary; this template deliberately keeps the manual step.
+
+## First real deployment (2026-12-18)
+
+Deployed with this runbook to account …5666, ap-southeast-2 (free plan, so 1-day DB backups).
+Observed results:
+
+- Stack `clouddrop-infra-prod`: CREATE_COMPLETE. The instance registered with SSM and the
+  bootstrap log ended with "bootstrap done" (Docker 25, Compose v5.0.2 checksum verified, 1 GB
+  swap, `/opt/clouddrop` root:root 750). IMDSv2 required, hop limit 2, no key pair.
+- `deploy.sh f2b76101e0aa`: settings written, images pulled, all migrations applied to RDS over
+  TLS, both backends healthy, health check passed in about 30 s, tag recorded.
+- From the internet: `/api/health/` 200, CSP header present, `/admin/` 404, port 22 closed.
+- `scripts/smoke_test.py --base-url http://<ElasticIp>`: 9/9 PASS against real S3, signed with
+  the instance role (no keys on the host).
+- A headless-Chrome upload through the live UI succeeded, so the S3 CORS rule for
+  `http://<ElasticIp>` works. Chrome logs that it ignores `Cross-Origin-Opener-Policy` on plain
+  HTTP (expected until HTTPS).
+
+Gotchas hit on the way, now handled in the scripts: the free-plan backup limit (above); AWS CLI
+v2 cannot read `--cli-input-json` from `/dev/stdin`, so `put-params.sh` uses a private temp file;
+the CLI's pager can stall a script on `(END)`, so the scripts set `AWS_PAGER=""`; `aws login`
+sessions expire after a few hours (`aws login --profile <name>` again).
 
 ## Limitations (honest)
 

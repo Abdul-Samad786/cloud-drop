@@ -12,6 +12,7 @@
 # (about 8 s in local measurements; see deploy/README.md).
 set -euo pipefail
 umask 077
+export AWS_PAGER="" # never open a pager; it would stall the script
 
 APP_DIR=/opt/clouddrop
 COMPOSE_FILE="${APP_DIR}/docker-compose.prod.yml"

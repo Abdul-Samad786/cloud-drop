@@ -7,9 +7,15 @@
 # Secrets never appear on the command line, in the terminal or in shell history:
 #   - SECRET_KEY is generated locally and never echoed
 #   - the DB password is read with "read -s"
-#   - values reach the AWS CLI as JSON on stdin, not as arguments (other users can see arguments in ps)
+#   - values reach the AWS CLI through a private temp file (mode 600, deleted right away), not as
+#     arguments (other users can see arguments in ps). AWS CLI v2 cannot read --cli-input-json
+#     from /dev/stdin, so a file is used.
 set -euo pipefail
 set +x # never trace: a trace would print secrets
+umask 077
+export AWS_PAGER="" # never open a pager; it would stall the script
+WORKDIR="$(mktemp -d)"
+trap 'rm -rf "$WORKDIR"' EXIT
 
 usage() {
   echo "usage: $0 --region <aws-region> [--env <name>]" >&2
@@ -64,14 +70,16 @@ DB_PASSWORD_URL="$(printf '%s' "$DB_PASSWORD" | python3 -c 'import sys, urllib.p
 DATABASE_URL="postgres://clouddrop_admin:${DB_PASSWORD_URL}@${DB_ENDPOINT}:5432/clouddrop?sslmode=require"
 unset DB_PASSWORD DB_PASSWORD_URL
 
-# put NAME TYPE: the value is read from stdin and sent to the AWS CLI as JSON on stdin.
+# put NAME TYPE: the value is read from stdin, written as a request file only this user can read,
+# sent to the AWS CLI and the file deleted immediately.
 put() {
-  local name="$1" type="$2"
+  local name="$1" type="$2" request="${WORKDIR}/request.json"
   python3 -c '
 import json, sys
 print(json.dumps({"Name": sys.argv[1], "Type": sys.argv[2], "Value": sys.stdin.read(),
-                  "Overwrite": True, "Tier": "Standard"}))' "${PREFIX}/${name}" "$type" |
-    aws ssm put-parameter --region "$REGION" --cli-input-json file:///dev/stdin >/dev/null
+                  "Overwrite": True, "Tier": "Standard"}))' "${PREFIX}/${name}" "$type" >"$request"
+  aws ssm put-parameter --region "$REGION" --cli-input-json "file://${request}" >/dev/null
+  rm -f "$request"
   echo "  wrote ${PREFIX}/${name} (${type})"
 }
 
