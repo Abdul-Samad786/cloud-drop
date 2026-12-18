@@ -6,9 +6,8 @@ PostgreSQL 16, Amazon S3 (`ap-southeast-2`).
 **Core rule:** file bytes never pass through Django. Browsers upload and download
 directly with presigned S3 URLs; Django only stores metadata and issues URLs.
 
-> Status: **Block 5 – React frontend.** Backend (auth, presigned file API, sharing,
-> activity), CI for backend and frontend, and a React app for all of it. Nginx and
-> deployment come in a later block.
+> Status: **Block 6 – production containers.** Backend, React frontend, CI, and
+> production images: two backends behind Nginx, tested locally. Not deployed to AWS yet.
 
 ## Layout
 
@@ -21,12 +20,14 @@ backend/            Django project
   sharing/          ShareLink, ActivityLog, share + public + activity API
   tests/            pytest suite (PostgreSQL + moto-mocked S3)
   scripts/          smoke_test.py: end-to-end check against real S3
-  requirements.txt  pinned dependencies
+  requirements.txt  pinned runtime dependencies (what the image installs)
+  requirements-dev.txt  runtime + test tools (pytest, pytest-django, moto)
   Dockerfile        production image (gunicorn, non-root)
 frontend/          React + Vite + Tailwind app (see "Frontend" below)
 .github/workflows/ ci-cd.yml: backend tests + frontend lint/test/build on push/PR to main
 deploy/            storage.yml (S3 + IAM, CloudFormation) and setup guide
-nginx/             placeholder for a later block
+nginx/             Nginx config for the frontend image (proxy, failover, headers)
+deploy/docker-compose.prod.yml   production stack; docker-compose.local.yml = laptop override
 docker-compose.yml  local PostgreSQL 16
 .env.example        configuration template (placeholders only)
 ```
@@ -63,7 +64,7 @@ docker-compose.yml  local PostgreSQL 16
    ```bash
    cd backend
    python3.12 -m venv .venv
-   .venv/bin/pip install -r requirements.txt
+   .venv/bin/pip install -r requirements-dev.txt
    ```
 
 4. **Migrate and run:**
@@ -194,6 +195,7 @@ Downloads ask for a `download-url` and then navigate to the returned signed URL.
 | `AWS_PROFILE` | no | — | optional; any source in boto3's default credential chain works |
 | `MAX_FILE_SIZE` | no | `52428800` (50 MB) | bytes |
 | `USER_QUOTA_BYTES` | no | `524288000` (500 MB) | bytes |
+| `TRUST_PROXY_HEADERS` | no | `False` | `True` only behind the CloudDrop Nginx: then throttling and the activity log use the Nginx-set `X-Forwarded-For` (see [deploy/README.md](deploy/README.md)) |
 | `POSTGRES_DB/USER/PASSWORD` | compose | — | used by `docker-compose.yml` |
 
 ## API
@@ -368,15 +370,21 @@ Over the limit returns `429` with a `Retry-After` header. Notes:
   `file_name` snapshot, so history survives file deletion. `user` is empty for anonymous
   visitors of a public link.
 
-## Docker image
+## Docker images and production
+
+Production runs two backend containers behind an Nginx container that also serves the
+React build. Images, Nginx config, the Compose files, local testing, failover and update
+measurements, and known limitations are documented in
+[deploy/README.md](deploy/README.md#production-containers-block-6).
 
 ```bash
 docker build -t clouddrop-backend:dev backend
-docker run --rm --network host --env-file .env clouddrop-backend:dev
+docker build -f frontend/Dockerfile -t clouddrop-frontend:dev .
 ```
 
 `python:3.12-slim`, runs as the non-root `app` user, serves with
 `gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 2`.
 No secrets are baked in: everything comes from runtime environment variables,
-and `.dockerignore` excludes `.env`, the virtualenv, tests and scripts. In AWS,
+and `.dockerignore` excludes `.env`, the virtualenv, tests and scripts. The image installs
+only `requirements.txt`, so pytest and moto are not in it. In AWS,
 give the container an IAM role (task or instance role) instead of keys.

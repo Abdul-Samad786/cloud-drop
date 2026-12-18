@@ -1,0 +1,55 @@
+# Override to run the production stack on a laptop. See deploy/README.md.
+#
+#   IMAGE_TAG=local docker compose -f deploy/docker-compose.prod.yml \
+#       -f deploy/docker-compose.local.yml up -d
+#
+# Adds a local Postgres, uses locally built images and local log files instead of
+# CloudWatch, and reads deploy/local.env (dummy values, gitignored) instead of
+# /opt/clouddrop/.env. "!override" replaces a setting instead of merging it.
+name: clouddrop-localprod   # never "clouddrop": that is the dev database's project
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    env_file: ./local.env
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: local
+
+  backend1:
+    image: clouddrop-backend:${IMAGE_TAG:-local}
+    pull_policy: never
+    env_file: !override ./local.env
+    logging: !override
+      driver: local
+    depends_on:
+      db:
+        condition: service_healthy
+
+  backend2:
+    image: clouddrop-backend:${IMAGE_TAG:-local}
+    pull_policy: never
+    env_file: !override ./local.env
+    logging: !override
+      driver: local
+    depends_on:
+      db:
+        condition: service_healthy
+
+  nginx:
+    image: clouddrop-frontend:${IMAGE_TAG:-local}
+    pull_policy: never
+    ports: !override
+      - "127.0.0.1:8088:80"
+    logging: !override
+      driver: local
+
+volumes:
+  pgdata:

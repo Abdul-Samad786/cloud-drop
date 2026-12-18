@@ -1,0 +1,10 @@
+# Build context is the repo root; only frontend/ and nginx/ are needed.
+*
+!frontend
+!nginx
+frontend/node_modules
+frontend/dist
+frontend/coverage
+frontend/.env
+frontend/.env.*
+!frontend/.env.example

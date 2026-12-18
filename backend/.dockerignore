@@ -11,3 +11,5 @@ tests/
 Dockerfile
 .dockerignore
 scripts/
+requirements-dev.txt
+pytest.ini

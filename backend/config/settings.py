@@ -14,6 +14,7 @@ env = environ.Env(
     AWS_REGION=(str, "ap-southeast-2"),
     MAX_FILE_SIZE=(int, 50 * 1024 * 1024),
     USER_QUOTA_BYTES=(int, 500 * 1024 * 1024),
+    TRUST_PROXY_HEADERS=(bool, False),
 )
 
 # Local development convenience: load the repo-root .env if it exists.
@@ -98,11 +99,23 @@ REST_FRAMEWORK = {
         "public": "10/minute",  # /api/public/<token>/ and /api/public/<token>/download/
         "auth": "10/minute",  # register and login
     },
-    # 0 = identify clients by REMOTE_ADDR only and ignore X-Forwarded-For, which any client
-    # can forge to dodge the limit. Revisit (set to the real proxy count) when Nginx fronts
-    # the app, otherwise every client will look like the proxy.
+    # Set below from TRUST_PROXY_HEADERS.
     "NUM_PROXIES": 0,
 }
+
+# TRUST_PROXY_HEADERS: only true when the app is reachable ONLY through our Nginx, which
+# overwrites X-Forwarded-For with the real client address ($remote_addr) and sets
+# X-Forwarded-Proto. Then:
+#   - throttling identifies clients by the last X-Forwarded-For entry (NUM_PROXIES = 1)
+#   - ActivityLog.ip_address uses the same value (files.views.client_ip)
+#   - request.is_secure() follows X-Forwarded-Proto
+# When false (the default, e.g. runserver or direct access), headers are ignored and
+# REMOTE_ADDR is used: anyone can send X-Forwarded-For, so trusting it without a proxy
+# that overwrites it would let clients dodge rate limits and fake their IP in the logs.
+TRUST_PROXY_HEADERS = env("TRUST_PROXY_HEADERS")
+REST_FRAMEWORK["NUM_PROXIES"] = 1 if TRUST_PROXY_HEADERS else 0
+if TRUST_PROXY_HEADERS:
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
 # Throttle counters live in the default cache. LocMemCache is per process (and so per
 # gunicorn worker and per container). A shared Redis cache is future work.
