@@ -3,12 +3,15 @@
 #   export ECR_REGISTRY=<account>.dkr.ecr.ap-southeast-2.amazonaws.com IMAGE_TAG=<git-sha>
 #   docker compose -f deploy/docker-compose.prod.yml up -d
 #
+# On the EC2 host deploy/deploy.sh sets both variables (registry from instance metadata).
+# Both are required: Compose stops with an error if either is missing.
+#
 # No database here: production uses RDS (DATABASE_URL in /opt/clouddrop/.env).
 # Backends are not published; only Nginx listens on the host (port 80).
 name: clouddrop-prod
 
 x-backend: &backend
-  image: ${ECR_REGISTRY}/clouddrop-backend:${IMAGE_TAG}
+  image: ${ECR_REGISTRY:?set ECR_REGISTRY}/clouddrop-backend:${IMAGE_TAG:?set IMAGE_TAG}
   restart: unless-stopped
   env_file: /opt/clouddrop/.env
   expose:
@@ -49,7 +52,7 @@ services:
         tag: backend2
 
   nginx:
-    image: ${ECR_REGISTRY}/clouddrop-frontend:${IMAGE_TAG}
+    image: ${ECR_REGISTRY:?set ECR_REGISTRY}/clouddrop-frontend:${IMAGE_TAG:?set IMAGE_TAG}
     restart: unless-stopped
     ports:
       - "80:80"

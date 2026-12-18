@@ -1,0 +1,471 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CloudDrop app hosting: one EC2 (Amazon Linux 2023, Docker Compose with nginx + two backends,
+  SSM access only, no SSH), a private encrypted RDS PostgreSQL 16 that forces SSL, two ECR repos,
+  a least-privilege instance role and an Elastic IP. The S3 bucket is an existing input, not
+  created here.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: "internet -80-> EIP/EC2 (nginx -> backend1,backend2) -5432/TLS-> RDS ; browser <-presigned-> S3 ; EC2 -443-> ECR,SSM,S3,CloudWatch"
+    must:
+      - "no SSH: port 22 never opened, no key pair; admin access via SSM Session Manager only"
+      - "no secrets in the template body; DbPassword is NoEcho; app settings live in SSM Parameter Store /clouddrop/<Env>/"
+      - "IAM limited to the statements below; nothing broader"
+      - "course project: single instance, single-AZ DB, HTTP only (not HA, not zero-downtime)"
+    ref: deploy/README.md (Block 7 runbook)
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Network }
+        Parameters: [VpcId, SubnetIds]
+      - Label: { default: Application }
+        Parameters: [Env, BucketName, InstanceType, LatestAmiId]
+      - Label: { default: Database }
+        Parameters: [DbInstanceClass, DbPassword]
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC to use (the default VPC is fine).
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      At least two PUBLIC subnets of that VPC in different Availability Zones (RDS needs two AZs
+      for its subnet group). The EC2 instance is placed in the first one.
+  BucketName:
+    Type: String
+    Description: Existing private S3 bucket for user files (from deploy/storage.yml).
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+  DbPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 20
+    MaxLength: 128
+    # RDS forbids / @ " and spaces in the master password.
+    AllowedPattern: "^[A-Za-z0-9!#$%^&*()_+=\\-\\[\\]{}:;,.?~|<>]+$"
+    Description: RDS master password (20+ characters; no / @ " or spaces). Never stored in the repo.
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.small, t3.micro]
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedPattern: "^db\\.[a-z0-9]+\\.[a-z0-9]+$"
+  Env:
+    Type: String
+    Default: prod
+    AllowedPattern: "^[a-z][a-z0-9-]{1,15}$"
+    Description: Environment name used in resource names, tags, the log group and the Parameter Store path.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Public SSM parameter that always points at the latest Amazon Linux 2023 AMI.
+
+Resources:
+  # ----------------------------------------------------------------- container registries
+  EcrBackendRepo:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "backend images; tags are immutable git SHAs so a tag always means the same image (rollback-safe)"
+        must:
+          - "repo must be emptied by hand before the stack can delete it (see README teardown)"
+    Properties:
+      RepositoryName: clouddrop-backend
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"Keep the last 5 images",
+          "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},
+          "action":{"type":"expire"}}]}
+      Tags:
+        - { Key: project, Value: clouddrop }
+        - { Key: env, Value: !Ref Env }
+
+  EcrFrontendRepo:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "frontend (nginx + React build) images; same settings as the backend repo"
+    Properties:
+      RepositoryName: clouddrop-frontend
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"Keep the last 5 images",
+          "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},
+          "action":{"type":"expire"}}]}
+      Tags:
+        - { Key: project, Value: clouddrop }
+        - { Key: env, Value: !Ref Env }
+
+  # ----------------------------------------------------------------- network security
+  Ec2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          web server. Ingress: HTTP only. Egress narrowed to HTTPS (ECR, SSM, S3, CloudWatch, OS
+          packages, the Compose download) plus PostgreSQL to the RDS group (separate resource to avoid
+          a circular reference). DNS to the VPC resolver and instance metadata are not filtered by
+          security groups.
+        must:
+          - "never open port 22"
+    Properties:
+      GroupDescription: CloudDrop EC2 - HTTP in, HTTPS and PostgreSQL out
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTP from anywhere (no TLS in this course setup)
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - Description: HTTPS to AWS APIs and package/download sites
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - { Key: Name, Value: !Sub "clouddrop-${Env}-ec2" }
+        - { Key: project, Value: clouddrop }
+
+  RdsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "database: reachable only from the EC2 group on 5432; the 127.0.0.1/32 egress rule removes the default allow-all egress"
+        must:
+          - "no CIDR-based ingress; only the EC2 security group"
+    Properties:
+      GroupDescription: CloudDrop RDS - PostgreSQL from the EC2 group only
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - Description: No outbound traffic needed (placeholder replaces the default allow-all)
+          IpProtocol: "-1"
+          CidrIp: 127.0.0.1/32
+      Tags:
+        - { Key: Name, Value: !Sub "clouddrop-${Env}-rds" }
+        - { Key: project, Value: clouddrop }
+
+  RdsIngressFromEc2:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RdsSecurityGroup
+      Description: PostgreSQL from the CloudDrop EC2 instance
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref Ec2SecurityGroup
+
+  Ec2EgressToRds:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref Ec2SecurityGroup
+      Description: PostgreSQL to the CloudDrop database
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !Ref RdsSecurityGroup
+
+  # ----------------------------------------------------------------- database
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub "CloudDrop ${Env} database subnets"
+      SubnetIds: !Ref SubnetIds
+      Tags:
+        - { Key: project, Value: clouddrop }
+
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "rds.force_ssl=1 rejects non-TLS connections; the app connects with sslmode=require"
+        must:
+          - "keep rds.force_ssl = 1"
+    Properties:
+      Description: !Sub "CloudDrop ${Env} PostgreSQL 16 - force SSL"
+      Family: postgres16
+      Parameters:
+        rds.force_ssl: "1"
+      Tags:
+        - { Key: project, Value: clouddrop }
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    # Delete the instance with the stack but keep a final snapshot (a small storage cost; delete
+    # it by hand when no longer needed - see README teardown).
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Metadata:
+      cfn-lint:
+        config:
+          # W1011 prefers a Secrets Manager dynamic reference. By design the password is a NoEcho
+          # parameter typed at deploy time (and read with "read -s" by put-params.sh to build
+          # DATABASE_URL). Alternative: ManageMasterUserPassword (see README limitations).
+          ignore_checks:
+            - W1011
+      com.aws.cloudformation.Context:
+        why: >-
+          app database. Single-AZ and db.t4g.micro to keep the course project cheap.
+          DeletionProtection is false on purpose so the stack can be torn down after the demo;
+          the Snapshot deletion policy still keeps a final copy.
+        must:
+          - "PubliclyAccessible false; StorageEncrypted true"
+          - "only reachable through RdsSecurityGroup"
+        mutable: review-required
+    Properties:
+      Engine: postgres
+      EngineVersion: "16"
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: "20"
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: false
+      PubliclyAccessible: false
+      DBName: clouddrop
+      MasterUsername: clouddrop_admin
+      MasterUserPassword: !Ref DbPassword
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      DBParameterGroupName: !Ref DbParameterGroup
+      VPCSecurityGroups:
+        - !Ref RdsSecurityGroup
+      BackupRetentionPeriod: 7
+      DeletionProtection: false
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      Tags:
+        - { Key: project, Value: clouddrop }
+        - { Key: env, Value: !Ref Env }
+
+  # ----------------------------------------------------------------- logs
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "docker-compose.prod.yml uses awslogs with awslogs-create-group=false, so the group must exist first"
+    Properties:
+      LogGroupName: !Sub "/clouddrop/${Env}"
+      RetentionInDays: 14
+
+  # ----------------------------------------------------------------- IAM
+  Ec2Role:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          instance role used by the host (SSM agent, ECR pulls, awslogs driver, deploy.sh reading
+          Parameter Store) and by the backend containers (S3 presigning) via IMDSv2.
+          SecureString parameters use the AWS-managed aws/ssm key, which needs no extra kms:Decrypt grant.
+        must:
+          - "no wildcard actions; S3 objects limited to users/*"
+          - "Parameter Store access limited to /clouddrop/<Env>/"
+        mutable: review-required
+    Properties:
+      RoleName: clouddrop-ec2-role
+      Description: CloudDrop EC2 instance role (SSM, ECR pull, S3 users/*, logs, Parameter Store)
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+      Policies:
+        - PolicyName: clouddrop-app
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: S3ObjectsUnderUsersPrefix
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:DeleteObject
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${BucketName}/users/*"
+              - Sid: S3ListBucketSoMissingObjectsAre404
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${BucketName}"
+              - Sid: CloudWatchLogsForClouddropGroups
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/clouddrop/*"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/clouddrop/*:log-stream:*"
+              - Sid: ReadAppParameters
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource:
+                  # GetParametersByPath is authorised against the path itself, so both ARNs are needed.
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/clouddrop/${Env}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/clouddrop/${Env}/*"
+      Tags:
+        - { Key: project, Value: clouddrop }
+
+  Ec2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: clouddrop-ec2-role
+      Roles:
+        - !Ref Ec2Role
+
+  # ----------------------------------------------------------------- compute
+  Ec2LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          launch template because AWS::EC2::Instance cannot set IMDS options. Hop limit 2 lets the
+          backend containers (one network hop behind the Docker bridge) reach IMDSv2 for role
+          credentials. UserData is idempotent (safe to re-run) and only prepares the host;
+          deploy.sh does the deploying.
+        must:
+          - "HttpTokens required (IMDSv2 only)"
+          - "no KeyName (no SSH keys)"
+    Properties:
+      LaunchTemplateName: !Sub "clouddrop-${Env}-ec2"
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt Ec2InstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref Ec2SecurityGroup
+        Monitoring:
+          Enabled: false
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: volume
+            Tags:
+              - { Key: project, Value: clouddrop }
+        UserData:
+          Fn::Base64: |
+            #!/bin/bash
+            # CloudDrop host bootstrap. Idempotent: every step checks before it changes anything.
+            set -euo pipefail
+            exec > >(tee -a /var/log/clouddrop-bootstrap.log) 2>&1
+            echo "bootstrap start $(date -Is)"
+
+            # Docker engine and jq from the Amazon Linux 2023 repositories.
+            dnf install -y docker jq
+            systemctl enable --now docker
+
+            # Docker Compose v2 CLI plugin, pinned version and checksum.
+            COMPOSE_VERSION=v5.0.2
+            COMPOSE_SHA256=2d880f723d3da7c779c54fdaea91a842fca8af55d1397f1ed8d7cbab3dd7af67
+            PLUGIN=/usr/local/lib/docker/cli-plugins/docker-compose
+            if ! docker compose version 2>/dev/null | grep -q "$COMPOSE_VERSION"; then
+              mkdir -p /usr/local/lib/docker/cli-plugins
+              curl -fsSL -o /tmp/docker-compose \
+                "https://github.com/docker/compose/releases/download/$COMPOSE_VERSION/docker-compose-linux-x86_64"
+              echo "$COMPOSE_SHA256  /tmp/docker-compose" | sha256sum -c -
+              install -m 0755 /tmp/docker-compose "$PLUGIN"
+              rm -f /tmp/docker-compose
+            fi
+            docker compose version
+
+            # 1 GB swap file, persisted in /etc/fstab.
+            if [ ! -f /swapfile ]; then
+              dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
+              chmod 600 /swapfile
+              mkswap /swapfile
+            fi
+            swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile
+            grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+
+            # App directory: root-owned; deploy.sh (run as root via SSM) writes .env here (mode 600).
+            install -d -m 0750 -o root -g root /opt/clouddrop
+
+            echo "bootstrap done $(date -Is)"
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - { Key: project, Value: clouddrop }
+
+  Ec2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref Ec2LaunchTemplate
+        Version: !GetAtt Ec2LaunchTemplate.LatestVersionNumber
+      SubnetId: !Select [0, !Ref SubnetIds]
+      Tags:
+        - { Key: Name, Value: !Sub "clouddrop-${Env}" }
+        - { Key: project, Value: clouddrop }
+        - { Key: env, Value: !Ref Env }
+
+  ElasticIp:
+    Type: AWS::EC2::EIP
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "stable public address for ALLOWED_HOSTS and the S3 CORS origin; billed as a public IPv4 address"
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Sub "clouddrop-${Env}" }
+        - { Key: project, Value: clouddrop }
+
+  ElasticIpAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt ElasticIp.AllocationId
+      InstanceId: !Ref Ec2Instance
+
+Outputs:
+  ElasticIp:
+    Description: Public IP of the app (http://<ElasticIp>). Goes into ALLOWED_HOSTS and the S3 CORS origins.
+    Value: !Ref ElasticIp
+  InstanceId:
+    Description: Use with "aws ssm start-session --target <InstanceId>".
+    Value: !Ref Ec2Instance
+  DbEndpoint:
+    Description: RDS host name for DATABASE_URL (port 5432, database clouddrop, user clouddrop_admin).
+    Value: !GetAtt Database.Endpoint.Address
+  EcrBackendUri:
+    Description: Push backend images here.
+    Value: !GetAtt EcrBackendRepo.RepositoryUri
+  EcrFrontendUri:
+    Description: Push frontend images here.
+    Value: !GetAtt EcrFrontendRepo.RepositoryUri
+  Ec2RoleName:
+    Description: Instance role name.
+    Value: !Ref Ec2Role
