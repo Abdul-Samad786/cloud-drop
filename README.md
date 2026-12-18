@@ -6,9 +6,9 @@ PostgreSQL 16, Amazon S3 (`ap-southeast-2`).
 **Core rule:** file bytes never pass through Django. Browsers upload and download
 directly with presigned S3 URLs; Django only stores metadata and issues URLs.
 
-> Status: **Block 4 – sharing and activity.** Auth, health check, CI, presigned file
-> API, share links with public download, and an activity feed. Frontend and Nginx
-> come in later blocks.
+> Status: **Block 5 – React frontend.** Backend (auth, presigned file API, sharing,
+> activity), CI for backend and frontend, and a React app for all of it. Nginx and
+> deployment come in a later block.
 
 ## Layout
 
@@ -23,9 +23,10 @@ backend/            Django project
   scripts/          smoke_test.py: end-to-end check against real S3
   requirements.txt  pinned dependencies
   Dockerfile        production image (gunicorn, non-root)
-.github/workflows/ ci-cd.yml: tests on push/PR to main
+frontend/          React + Vite + Tailwind app (see "Frontend" below)
+.github/workflows/ ci-cd.yml: backend tests + frontend lint/test/build on push/PR to main
 deploy/            storage.yml (S3 + IAM, CloudFormation) and setup guide
-frontend/ nginx/   placeholders for later blocks
+nginx/             placeholder for a later block
 docker-compose.yml  local PostgreSQL 16
 .env.example        configuration template (placeholders only)
 ```
@@ -81,6 +82,104 @@ docker-compose.yml  local PostgreSQL 16
    ```bash
    .venv/bin/pytest
    ```
+
+## Frontend
+
+React 19 + Vite + Tailwind CSS v4 + Axios + React Router, written in **JavaScript**
+(JSX), not TypeScript, to keep it easy to read and teach. Linted with ESLint, tested
+with Vitest + Testing Library.
+
+### Run it
+
+Start the backend first (see "Local setup"; it must be on port 8000), then:
+
+```bash
+cd frontend
+npm ci
+npm run dev        # http://localhost:5173
+```
+
+Vite proxies `/api` to `http://localhost:8000`, so the browser only ever talks to one
+origin and no CORS setup is needed in development. Uploads and downloads go straight
+to S3, so the bucket's CORS rule must allow `http://localhost:5173` (the CloudFormation
+template's default does).
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | dev server on port 5173 with hot reload |
+| `npm run lint` | ESLint (also blocks `console.log`, so tokens and signed URLs can't be logged by accident) |
+| `npm run test` | Vitest: token refresh logic, upload ordering, public share page |
+| `npm run build` | production build into `frontend/dist/` |
+
+Optional settings live in `frontend/.env` (copy `frontend/.env.example`). `VITE_*`
+values are compiled into the JavaScript bundle and visible to everyone, so never
+put secrets there.
+
+### Pages
+
+| Route | Login | What it does |
+|---|---|---|
+| `/register`, `/login` | no | create an account (then logs in) / log in |
+| `/` | yes | username, storage bar, upload with progress, file list with Download / Share / Delete (asks first) |
+| share dialog | yes | modal on `/`: optional expiry, password, max downloads; lists links with status (active, revoked, expired, limit reached) and downloads used; copy link; revoke |
+| `/s/:token` | no | public download page; sends no Authorization header, even for a logged-in visitor |
+| `/activity` | yes | the activity feed, newest first, "Load more" pages through it |
+
+### How the code is organised
+
+```
+src/api/tokens.js     the ONLY place tokens are read or written (localStorage)
+src/api/client.js     Axios instances + the 401 → refresh → retry interceptor
+src/api/files.js      file endpoints and uploadFile(): ticket → S3 → confirm
+src/api/shares.js     share links and the public page's calls
+src/api/activity.js   activity feed + human-readable event labels
+src/pages/…           one component per route; src/components/… shared pieces
+```
+
+### Login tokens and refresh
+
+`api` (our backend) adds `Authorization: Bearer <access>` to every request. When a
+request gets `401`, the client calls `POST /api/auth/token/refresh/` **once**, stores the
+new access token and retries the original request **once**. If several requests fail at
+the same moment they all wait for the **same** refresh call (one shared promise), so
+the backend sees one refresh, not five. If the refresh fails, both tokens are cleared
+and the user is sent to `/login`. Login, register and the public page use a separate
+`publicApi` instance that never sends a token; S3 uploads use `s3Client`, which never
+sends our `Authorization` header.
+
+**Why localStorage, and what's wrong with it:** tokens are kept in `localStorage` so a
+reload doesn't log you out. Any JavaScript running on the page can read
+`localStorage`, so one cross-site scripting (XSS) bug would let an attacker steal the
+tokens; the refresh token is valid for a day. React escapes text, the app never uses
+`dangerouslySetInnerHTML`, and access tokens only last 15 minutes. That reduces the
+risk but doesn't remove it. **The production fix** is for the backend to put the
+refresh token in an `httpOnly`, `Secure`, `SameSite` cookie, which JavaScript cannot
+read at all, keep the short-lived access token only in memory, and add CSRF protection
+for the cookie-authenticated endpoints.
+
+### Upload flow in the browser
+
+1. `POST /api/files/upload-url/` with name, size and type. A too-large file, a full
+   quota or a bad request is reported clearly and stops here.
+2. `POST` a `FormData` to the presigned S3 URL: every signed field first, **the file
+   last** (S3 ignores fields after the file). No `Authorization` header. Axios'
+   `onUploadProgress` drives the progress bar.
+3. `POST /api/files/<id>/confirm/`. This runs **only if step 2 succeeded**. If S3
+   fails, the user is told nothing was saved, and the pending record is removed later by
+   `cleanup_pending`.
+
+Downloads ask for a `download-url` and then navigate to the returned signed URL.
+
+### Known limitations
+
+- **Storage quota is a build-time setting.** `/api/auth/me/` returns `storage_used` but
+  not the quota, so the bar reads `VITE_USER_QUOTA_BYTES` (default 500 MB) and must
+  match `USER_QUOTA_BYTES` on the backend. Returning the quota from `/me` would fix this.
+- The public page can't tell a visitor whether a link expired, was revoked or never
+  existed: the API deliberately answers the same `404` for all three, and the page says
+  so.
+- Tokens in `localStorage` (see above).
+- Local development needs Node 20.19+ or 22.12+ (Vite 8). CI uses the current LTS.
 
 ## Configuration
 
