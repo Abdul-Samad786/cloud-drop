@@ -9,6 +9,7 @@ backend's file API needs in S3:
 | `FilesBucketPolicy` | Denies plain HTTP and TLS older than 1.2. |
 | `AppAccessPolicy` | Least-privilege IAM policy: `PutObject`/`GetObject`/`DeleteObject` on `users/*`, plus `ListBucket` so a missing object returns 404 (confirm → 400) rather than 403 (confirm → 502). |
 | `DevUser` | Optional (`CreateDevUser=true`): an IAM user with that policy for local development. The template creates **no access keys**; you create one by hand. |
+| `AppRoleName` (parameter) | Optional: name of an existing IAM role to attach `AppAccessPolicy` to, such as a dev assume-role profile's role, an ECS task role or an instance role. |
 
 Nothing here is deployed automatically. You run every command below yourself.
 Cost for dev usage is a few cents a month.
@@ -31,6 +32,10 @@ aws cloudformation deploy \
   --profile <admin-profile>
 ```
 
+If your backend profile assumes an existing role (a profile with `role_arn` and
+`source_profile`), add `AppRoleName=<that role's name>` to `--parameter-overrides` so
+the role gets the policy, and skip step 3's access key.
+
 To allow other frontend origins, add for example
 `AllowedOrigins=http://localhost:5173,https://app.example.com` to
 `--parameter-overrides`. Wildcards are deliberately not used.
@@ -46,6 +51,8 @@ aws cloudformation describe-stacks --stack-name clouddrop-storage-dev \
 You'll get `BucketName`, `BucketRegion`, `AppAccessPolicyArn` and `DevUserName`.
 
 ## 3. Create the `clouddrop-dev` profile
+
+(Skip this if you used `AppRoleName` with an assume-role profile.)
 
 1. In the IAM console, open **Users → `<DevUserName>` → Security credentials → Create
    access key** and choose "Local code". The console shows the secret only once.
@@ -74,6 +81,8 @@ AWS_REGION=ap-southeast-2
 AWS_PROFILE=clouddrop-dev
 ```
 
+Don't put a space after `=`. Settings now trim it, but other tools reading the same file may not.
+
 `AWS_PROFILE` works for `manage.py runserver` on your machine only. A Docker container
 has no `~/.aws`, so remove that line (or mount `~/.aws` read-only) when running the image.
 In AWS, attach `AppAccessPolicyArn` to the task or instance role and set no profile.
@@ -86,7 +95,10 @@ cd backend
 .venv/bin/python scripts/smoke_test.py          # terminal 2
 ```
 
-Every step should print `PASS`, ending with `RESULT: PASS`. This is the first time the
+Every step should print `PASS`, ending with `RESULT: PASS`. Last verified against the dev
+stack on 2026-12-18: all 9 steps passed. Separately, S3 rejected uploads one byte over
+(`EntityTooLarge`) and under (`EntityTooSmall`) the declared size, and with a different
+Content-Type (`AccessDenied`). This is the first time the
 upload size limit and the 403 on unsigned URLs are proven against real S3.
 
 | Failing step | Likely cause |

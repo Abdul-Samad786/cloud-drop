@@ -29,9 +29,15 @@ Parameters:
     Default: "true"
     AllowedValues: ["true", "false"]
     Description: Create an IAM user for local development (you create its access key by hand). Use false in prod and attach the policy to a role instead.
+  AppRoleName:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[\\w+=,.@-]{0,64}$"
+    Description: Optional name of an existing IAM role (dev assume-role profile, ECS task role, instance role) to attach the app policy to. Leave empty for none.
 
 Conditions:
   CreateUser: !Equals [!Ref CreateDevUser, "true"]
+  HasAppRole: !Not [!Equals [!Ref AppRoleName, ""]]
 
 Resources:
   FilesBucket:
@@ -123,6 +129,7 @@ Resources:
     Properties:
       Description: CloudDrop backend access to the files bucket (presign, head, delete).
       Users: !If [CreateUser, [!Ref DevUser], !Ref "AWS::NoValue"]
+      Roles: !If [HasAppRole, [!Ref AppRoleName], !Ref "AWS::NoValue"]
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
