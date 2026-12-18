@@ -9,10 +9,12 @@ WORKDIR /app
 
 RUN groupadd --system app && useradd --system --gid app --no-create-home app
 
+# Runtime dependencies only (no pytest/moto; those are in requirements-dev.txt).
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY --chown=app:app . .
+# Code stays owned by root: the app user can read and run it but not modify it.
+COPY . .
 
 USER app
 EXPOSE 8000

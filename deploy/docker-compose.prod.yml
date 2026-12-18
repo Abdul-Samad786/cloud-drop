@@ -1,0 +1,65 @@
+# CloudDrop production stack for ONE host (e.g. an EC2 instance). See deploy/README.md.
+#
+#   export ECR_REGISTRY=<account>.dkr.ecr.ap-southeast-2.amazonaws.com IMAGE_TAG=<git-sha>
+#   docker compose -f deploy/docker-compose.prod.yml up -d
+#
+# No database here: production uses RDS (DATABASE_URL in /opt/clouddrop/.env).
+# Backends are not published; only Nginx listens on the host (port 80).
+name: clouddrop-prod
+
+x-backend: &backend
+  image: ${ECR_REGISTRY}/clouddrop-backend:${IMAGE_TAG}
+  restart: unless-stopped
+  env_file: /opt/clouddrop/.env
+  expose:
+    - "8000"
+  healthcheck:
+    # python:3.12-slim has no curl; urlopen raises (exit 1) on errors and non-2xx.
+    # Uses Host "localhost", so ALLOWED_HOSTS must include localhost.
+    test:
+      - CMD
+      - python
+      - -c
+      - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/health/', timeout=4).status == 200 else 1)"
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 20s
+
+x-awslogs-options: &awslogs-options
+  awslogs-region: ap-southeast-2
+  awslogs-group: /clouddrop/prod
+  awslogs-create-group: "false"   # the log group is created once, outside Compose
+
+services:
+  backend1:
+    <<: *backend
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        tag: backend1
+
+  backend2:
+    <<: *backend
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        tag: backend2
+
+  nginx:
+    image: ${ECR_REGISTRY}/clouddrop-frontend:${IMAGE_TAG}
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      backend1:
+        condition: service_healthy
+      backend2:
+        condition: service_healthy
+    logging:
+      driver: awslogs
+      options:
+        <<: *awslogs-options
+        tag: nginx

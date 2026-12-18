@@ -25,3 +25,6 @@ media/
 
 # Claude Code local settings
 .claude/
+
+# Local production-stack test (deploy/docker-compose.local.yml)
+deploy/local.env

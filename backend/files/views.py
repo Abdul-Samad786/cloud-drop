@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import uuid
 
@@ -31,9 +32,21 @@ def storage_error_response():
 
 
 def client_ip(request):
-    # REMOTE_ADDR only. X-Forwarded-For is not trusted until the Nginx block
-    # defines which proxy is allowed to set it.
-    return request.META.get("REMOTE_ADDR") or None
+    """The client's IP address for the activity log.
+
+    Same rule as DRF throttling (REST_FRAMEWORK["NUM_PROXIES"]): with TRUST_PROXY_HEADERS
+    take the last X-Forwarded-For entry, which our Nginx sets to the real client address;
+    otherwise (or if that value is missing or not an IP) use REMOTE_ADDR.
+    """
+    remote = request.META.get("REMOTE_ADDR") or None
+    if not settings.TRUST_PROXY_HEADERS:
+        return remote
+    forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
+    candidate = forwarded.split(",")[-1].strip()
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return remote
 
 
 def log_event(request, event_type, file):

@@ -1,1 +1,123 @@
 @import "tailwindcss";
+/* Self-hosted variable font: bundled by Vite into /assets, so the strict CSP
+   (font-src 'self') is satisfied. No Google Fonts, no CDN. */
+@import "@fontsource-variable/inter";
+
+/* ============================================================================
+   Design tokens. Everything visual comes from here; components only use the
+   utility classes these create (bg-surface, text-ink-muted, rounded-card, ...).
+   ========================================================================== */
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  /* Brand: one confident indigo, with a violet partner for gradients. */
+  --color-brand-50: #eef2ff;
+  --color-brand-100: #e0e7ff;
+  --color-brand-200: #c7d2fe;
+  --color-brand-300: #a5b4fc;
+  --color-brand-400: #818cf8;
+  --color-brand-500: #6366f1;
+  --color-brand-600: #4f46e5;
+  --color-brand-700: #4338ca;
+  --color-brand-800: #3730a3;
+  --color-brand-900: #312e81;
+  --color-brand-950: #1e1b4b;
+  --color-accent-400: #a78bfa;
+  --color-accent-500: #8b5cf6;
+  --color-accent-600: #7c3aed;
+
+  /* Semantic surfaces and text (light theme; dark overrides below). */
+  --color-canvas: #f6f7fb;          /* page background */
+  --color-surface: #ffffff;         /* cards, dialogs, top bar */
+  --color-surface-muted: #f1f3f9;   /* table headers, inputs at rest, chips */
+  --color-line: #e3e6ef;            /* borders and dividers */
+  --color-line-strong: #cdd2df;
+  --color-ink: #0f172a;             /* primary text */
+  --color-ink-muted: #475569;       /* secondary text */
+  --color-ink-soft: #64748b;        /* helper text, placeholders (AA on surface) */
+
+  /* Shape and depth. */
+  --radius-ui: 0.75rem;     /* inputs, buttons, chips */
+  --radius-card: 1.25rem;   /* cards, dialogs */
+  --shadow-soft: 0 1px 2px rgb(15 23 42 / 0.04), 0 4px 12px -2px rgb(15 23 42 / 0.06);
+  --shadow-lift: 0 2px 4px rgb(15 23 42 / 0.04), 0 12px 32px -6px rgb(15 23 42 / 0.12);
+  --shadow-glow: 0 8px 24px -6px rgb(79 70 229 / 0.45);
+
+  /* Motion. */
+  --animate-fade-in: fade-in 180ms ease-out both;
+  --animate-scale-in: scale-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-shimmer: shimmer 1.4s ease-in-out infinite;
+
+  @keyframes fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes scale-in {
+    from { opacity: 0; transform: translateY(6px) scale(0.97); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes shimmer {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+  }
+}
+
+/* Dark theme: follows the OS setting (Tailwind's dark: variant does too). */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-canvas: #0b0f1a;
+    --color-surface: #121828;
+    --color-surface-muted: #1a2133;
+    --color-line: #243049;
+    --color-line-strong: #33415e;
+    --color-ink: #e8ecf5;
+    --color-ink-muted: #a9b4c8;
+    --color-ink-soft: #8b97ad;
+    --shadow-soft: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 12px -2px rgb(0 0 0 / 0.35);
+    --shadow-lift: 0 2px 4px rgb(0 0 0 / 0.3), 0 16px 40px -8px rgb(0 0 0 / 0.55);
+    color-scheme: dark;
+  }
+}
+
+/* The brand gradient, used by primary buttons, the auth panel and progress bars. */
+@utility bg-brand-gradient {
+  background-image: linear-gradient(135deg, var(--color-brand-600) 0%, var(--color-accent-500) 100%);
+}
+@utility bg-brand-soft {
+  background-image:
+    radial-gradient(60rem 30rem at 10% -10%, rgb(99 102 241 / 0.16), transparent 60%),
+    radial-gradient(50rem 30rem at 110% 10%, rgb(139 92 246 / 0.14), transparent 60%);
+}
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    @apply bg-canvas text-ink;
+    font-feature-settings: "cv11", "ss01";
+  }
+  /* A clearly visible focus ring for keyboard users, everywhere. */
+  :focus-visible {
+    outline: 2px solid var(--color-brand-500);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: var(--color-brand-200);
+    color: var(--color-brand-900);
+  }
+}
+
+/* Respect "reduce motion": keep state changes, drop the movement. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
