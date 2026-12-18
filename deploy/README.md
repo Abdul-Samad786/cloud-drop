@@ -300,3 +300,184 @@ the config changes.
   connect timeouts); lowering `proxy_connect_timeout` trades this against false failures.
 - The Nginx master process runs as root inside its container (workers don't); an
   unprivileged Nginx image would remove that.
+
+---
+
+# Block 7 runbook: running CloudDrop on AWS
+
+Files: [`infra.yml`](infra.yml) (CloudFormation), [`put-params.sh`](put-params.sh) (run on your
+machine), [`deploy.sh`](deploy.sh) (run on the EC2 host),
+[`docker-compose.prod.yml`](docker-compose.prod.yml).
+
+```
+internet ──80──► Elastic IP ─► EC2 t3.small (Amazon Linux 2023, Docker Compose)
+                                 nginx ─► backend1, backend2 ──5432/TLS──► RDS PostgreSQL 16 (private)
+                                 │  role: SSM, ECR pull, S3 users/*, logs, Parameter Store
+browser ◄──── presigned URLs ───►  S3 bucket (existing, from storage.yml)
+admin ── SSM Session Manager ──► EC2 (no SSH, port 22 closed, no key pair)
+```
+
+What `infra.yml` creates in ap-southeast-2: ECR repos `clouddrop-backend` and
+`clouddrop-frontend` (scan on push, keep the last 5 images, immutable tags); security groups
+(EC2: port 80 in from anywhere, out only 443 and 5432 to RDS; RDS: 5432 only from the EC2
+group); a DB subnet group and parameter group (`rds.force_ssl=1`); RDS PostgreSQL 16
+(`db.t4g.micro`, 20 GB gp3, single-AZ, encrypted, not public, 7-day backups, database
+`clouddrop`, user `clouddrop_admin`); the log group `/clouddrop/prod` (14-day retention; Compose's
+awslogs driver needs it to exist); the role and instance profile `clouddrop-ec2-role`; the EC2
+instance (latest AL2023 AMI, 20 GB encrypted gp3, IMDSv2 required with hop limit 2 so containers
+can get role credentials, no key pair, basic monitoring); an Elastic IP.
+
+**DeletionProtection is false on purpose:** this is a course project that must be torn down
+after the demo, and with protection on, deleting the stack fails until someone turns it off by
+hand. The DB's `DeletionPolicy: Snapshot` still keeps a final snapshot when the stack is deleted.
+
+## Order of steps
+
+Prerequisites: AWS CLI v2 with an admin profile (`<admin-profile>` below), the
+[Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html),
+Docker, and the storage stack from the top of this file (the bucket name).
+
+**1. Pick the network.** In the default VPC, pick two public subnets in different
+Availability Zones; the instance goes in the first one.
+
+**2. Deploy the stack** (about 10–15 minutes; RDS is the slow part). Keep the DB password in a
+password manager: you need it again in step 4.
+
+```bash
+read -rs DB_PASSWORD   # 20+ characters, no / @ " or spaces; input hidden
+aws cloudformation deploy --region ap-southeast-2 --profile <admin-profile> \
+  --template-file deploy/infra.yml --stack-name clouddrop-infra-prod \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides VpcId=vpc-xxxx SubnetIds=subnet-aaaa,subnet-bbbb \
+    BucketName=<bucket> "DbPassword=$DB_PASSWORD"
+unset DB_PASSWORD
+aws cloudformation describe-stacks --region ap-southeast-2 --profile <admin-profile> \
+  --stack-name clouddrop-infra-prod --query "Stacks[0].Outputs" --output table
+```
+
+`CAPABILITY_NAMED_IAM` is needed because the role has a fixed name.
+
+**3. Allow the new origin in S3 CORS.** Browsers upload straight to S3, so the bucket's CORS
+rule must include `http://<ElasticIp>`. The storage stack owns that rule, so update its
+`AllowedOrigins` parameter (repeat the other parameters with the values you used before),
+rather than editing CORS in the console, which a later stack update would undo:
+
+```bash
+aws cloudformation deploy --region ap-southeast-2 --profile <admin-profile> \
+  --template-file deploy/storage.yml --stack-name clouddrop-storage-dev --capabilities CAPABILITY_IAM \
+  --parameter-overrides Environment=dev CreateDevUser=true AppRoleName=clouddrop-dev-role \
+    "AllowedOrigins=http://localhost:5173,http://<ElasticIp>"
+```
+
+**4. Store the app settings in Parameter Store.**
+
+```bash
+AWS_PROFILE=<admin-profile> ./deploy/put-params.sh --region ap-southeast-2
+```
+
+It asks for the Elastic IP, the DB endpoint, the bucket and (hidden) the DB password; it
+generates `SECRET_KEY` itself. Nothing secret is printed or passed as a command argument.
+
+**5. Build and push the images** (from the repo root, tag = commit):
+
+```bash
+export AWS_PROFILE=<admin-profile> AWS_REGION=ap-southeast-2
+REGISTRY=$(aws sts get-caller-identity --query Account --output text).dkr.ecr.ap-southeast-2.amazonaws.com
+TAG=$(git rev-parse --short=12 HEAD)
+aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+docker build -t "$REGISTRY/clouddrop-backend:$TAG" backend
+docker build -f frontend/Dockerfile -t "$REGISTRY/clouddrop-frontend:$TAG" .
+docker push "$REGISTRY/clouddrop-backend:$TAG"
+docker push "$REGISTRY/clouddrop-frontend:$TAG"
+echo "$TAG"
+```
+
+Tags are immutable: a tag can be pushed once, so always deploy a new commit as a new tag.
+
+**6. Put the deploy files on the host** (in an SSM session; `<commit>` = the pushed commit):
+
+```bash
+aws ssm start-session --region ap-southeast-2 --profile <admin-profile> --target <InstanceId>
+# on the instance:
+sudo tail -n 3 /var/log/clouddrop-bootstrap.log          # expect "bootstrap done"
+BASE=https://raw.githubusercontent.com/Abdul-Samad786/cloud-drop/<commit>/deploy
+sudo curl -fsSL -o /opt/clouddrop/deploy.sh "$BASE/deploy.sh"
+sudo curl -fsSL -o /opt/clouddrop/docker-compose.prod.yml "$BASE/docker-compose.prod.yml"
+sudo chmod 700 /opt/clouddrop/deploy.sh
+```
+
+**7. Deploy:** `sudo /opt/clouddrop/deploy.sh <TAG>`. It writes `/opt/clouddrop/.env` from
+Parameter Store (mode 600, never printed), logs in to ECR, pulls, runs migrations in a one-off
+container (a failed migration stops the deploy before any running container changes), starts the
+stack and waits up to 60 s for `/api/health/`. Only then does it record the tag in
+`/opt/clouddrop/last_good_tag`. On failure it prints container status and logs, exits non-zero
+and leaves `last_good_tag` alone.
+
+**8. Check:** open `http://<ElasticIp>`, and from your machine run
+`backend/.venv/bin/python backend/scripts/smoke_test.py --base-url http://<ElasticIp>`.
+
+**Updates:** repeat steps 5–7 with a new tag. Each deploy recreates the containers, so the site
+is **briefly unavailable (about 8 s measured locally)**: this is not zero-downtime.
+**Rollback:** `sudo /opt/clouddrop/deploy.sh rollback` redeploys `last_good_tag`. It skips
+migrations and does not reverse schema changes, so the previous code must still work with the
+current schema.
+
+## Cost
+
+Roughly **$50 per month if left running 24/7** (EC2 t3.small, RDS db.t4g.micro, the public
+IPv4 address, EBS and RDS storage, backups, logs, ECR storage; check the AWS Pricing
+Calculator for exact numbers). The Elastic IP and storage are charged even while the instance
+is stopped. **Stop the instance and database between demo sessions, and delete everything after
+the demo** (RDS restarts automatically after 7 days stopped).
+
+## Teardown (in this order)
+
+```bash
+export AWS_PROFILE=<admin-profile> AWS_REGION=ap-southeast-2
+# 1. Empty both ECR repositories (CloudFormation cannot delete a repository that has images)
+for repo in clouddrop-backend clouddrop-frontend; do
+  ids=$(aws ecr list-images --repository-name "$repo" --query 'imageIds' --output json)
+  [ "$ids" = "[]" ] || aws ecr batch-delete-image --repository-name "$repo" --image-ids "$ids" >/dev/null
+done
+# 2. Delete the stack (EC2, Elastic IP, RDS with a final snapshot, roles, groups, log group, repos)
+aws cloudformation delete-stack --stack-name clouddrop-infra-prod
+aws cloudformation wait stack-delete-complete --stack-name clouddrop-infra-prod
+# 3. Delete what the stack does not own: the app parameters and, once you don't need it, the final DB snapshot
+aws ssm delete-parameters --names $(aws ssm get-parameters-by-path --path /clouddrop/prod/ --query 'Parameters[].Name' --output text)
+aws rds describe-db-snapshots --snapshot-type manual --query 'DBSnapshots[].DBSnapshotIdentifier' --output text
+aws rds delete-db-snapshot --db-snapshot-identifier <snapshot-id>
+# 4. Verify nothing remains (each should print nothing, or an empty list)
+aws cloudformation describe-stacks --stack-name clouddrop-infra-prod 2>&1 | grep -c ValidationError   # 1 = gone
+aws ec2 describe-instances --filters Name=tag:project,Values=clouddrop Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId'
+aws ec2 describe-addresses --filters Name=tag:project,Values=clouddrop --query 'Addresses[].PublicIp'
+aws rds describe-db-instances --query "DBInstances[?DBName=='clouddrop'].DBInstanceIdentifier"
+aws rds describe-db-snapshots --snapshot-type manual --query 'DBSnapshots[].DBSnapshotIdentifier'
+aws ecr describe-repositories --query "repositories[?starts_with(repositoryName,'clouddrop')].repositoryName"
+aws ssm get-parameters-by-path --path /clouddrop/prod/ --query 'Parameters[].Name'
+```
+
+The S3 bucket belongs to the storage stack and is retained on purpose; delete it separately
+(see "Teardown" near the top) if you're finished with it. Also remove `http://<ElasticIp>` from
+its CORS origins. Note: CloudFormation's ECR resource does support `EmptyOnDelete: true`, which
+would make step 1 unnecessary; this template deliberately keeps the manual step.
+
+## Limitations (honest)
+
+- **A single EC2 instance is a single point of failure.** If the instance, its Availability Zone
+  or Docker fails, the site is down until the instance is replaced or repaired.
+- **Two backend containers on one host are not infrastructure high availability.** They survive
+  one crashed process, not a failed machine. The database is single-AZ as well.
+- **HTTP only.** No TLS between browsers and the site (passwords and tokens cross the internet
+  unencrypted). Real use needs HTTPS (a domain plus an ALB with an ACM certificate, or a
+  certificate in Nginx). Traffic to RDS and S3 does use TLS.
+- **Not zero-downtime.** Every deploy and rollback interrupts the site for a few seconds.
+- **The throttle cache is per container** (per gunicorn worker, in fact), so the effective rate
+  limit is several times 10/min; a shared Redis cache would fix it.
+- **Stack updates can replace the instance.** `LatestAmiId` is re-resolved on every stack update;
+  if a newer AMI exists, the instance is replaced (new disk; `/opt/clouddrop` is empty again).
+  Redo steps 6–7 after such an update.
+- **The DB password is a NoEcho parameter.** It is hidden from CloudFormation output but is typed
+  into the deploy command. `ManageMasterUserPassword` (RDS stores it in Secrets Manager) would
+  avoid that, at the cost of fetching it from Secrets Manager to build `DATABASE_URL`.
+- **No alarms or dashboards**, no scheduled `cleanup_pending`, and no automated S3 backups.
+- **Rollback doesn't reverse migrations.**
